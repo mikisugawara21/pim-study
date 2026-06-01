@@ -1,0 +1,266 @@
+-- =============================================================
+-- 製品情報管理システム (PIM)
+-- DDL - PostgreSQL 14+
+-- 作成日: 2025-06-01
+-- 作成者: 開発チーム
+-- =============================================================
+
+
+-- =============================================================
+-- 0. 拡張・スキーマ設定
+-- =============================================================
+-- UUID 生成が必要な場合は有効化（今回はBIGSERIALのため不要）
+-- CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+SET client_encoding = 'UTF8';
+
+
+-- =============================================================
+-- 1. カテゴリマスタ (m_category)
+-- =============================================================
+-- 製品を分類するカテゴリのマスタテーブル。
+-- 外部キーの参照先になるため、最初に作成する。
+-- =============================================================
+CREATE TABLE m_category (
+    category_id     SERIAL          NOT NULL,           -- カテゴリID（自動採番）
+    category_name   VARCHAR(50)     NOT NULL,           -- カテゴリ名
+    sort_order      INTEGER         NOT NULL DEFAULT 0, -- 表示順
+    created_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 作成日時
+    updated_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 更新日時
+
+    -- 主キー制約
+    CONSTRAINT pk_m_category PRIMARY KEY (category_id),
+
+    -- ユニーク制約（カテゴリ名の重複不可）
+    CONSTRAINT uq_m_category_name UNIQUE (category_name)
+);
+
+-- コメント
+COMMENT ON TABLE  m_category              IS 'カテゴリマスタ';
+COMMENT ON COLUMN m_category.category_id   IS 'カテゴリID（自動採番）';
+COMMENT ON COLUMN m_category.category_name IS 'カテゴリ名';
+COMMENT ON COLUMN m_category.sort_order    IS '表示順（昇順）';
+COMMENT ON COLUMN m_category.created_at    IS '作成日時';
+COMMENT ON COLUMN m_category.updated_at    IS '更新日時';
+
+-- インデックス
+CREATE INDEX idx_m_category_sort ON m_category (sort_order);
+
+
+-- =============================================================
+-- 2. 製品情報テーブル (t_product)
+-- =============================================================
+-- 製品の基本情報を管理する。
+-- 論理削除方式（deleted_at で管理）を採用。
+-- =============================================================
+CREATE TABLE t_product (
+    product_id      BIGSERIAL       NOT NULL,           -- 製品ID（自動採番）
+    product_code    VARCHAR(20)     NOT NULL,           -- 品番
+    product_name    VARCHAR(100)    NOT NULL,           -- 品名
+    category_id     INTEGER         NOT NULL,           -- カテゴリID（m_category 参照）
+    status          VARCHAR(10)     NOT NULL DEFAULT 'active', -- ステータス: active / inactive
+    remarks         VARCHAR(500),                       -- 備考（任意）
+    created_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 作成日時
+    updated_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 更新日時
+    deleted_at      TIMESTAMP,                          -- 削除日時（論理削除。NULLは未削除）
+    created_by      VARCHAR(50)     NOT NULL,           -- 作成者
+    updated_by      VARCHAR(50)     NOT NULL,           -- 更新者
+
+    -- 主キー制約
+    CONSTRAINT pk_t_product PRIMARY KEY (product_id),
+
+    -- 品番ユニーク制約（論理削除されていないもの）
+    -- ※ 部分インデックスで対応（下部インデックス参照）
+
+    -- ステータス値チェック制約
+    CONSTRAINT chk_t_product_status CHECK (status IN ('active', 'inactive')),
+
+    -- 外部キー制約（カテゴリマスタ参照）
+    CONSTRAINT fk_t_product_category FOREIGN KEY (category_id)
+        REFERENCES m_category (category_id)
+        ON UPDATE CASCADE
+        ON DELETE RESTRICT
+);
+
+-- コメント
+COMMENT ON TABLE  t_product              IS '製品情報テーブル';
+COMMENT ON COLUMN t_product.product_id   IS '製品ID（自動採番）';
+COMMENT ON COLUMN t_product.product_code IS '品番（半角英数字・ハイフン）';
+COMMENT ON COLUMN t_product.product_name IS '品名';
+COMMENT ON COLUMN t_product.category_id  IS 'カテゴリID（m_category.category_id 参照）';
+COMMENT ON COLUMN t_product.status       IS 'ステータス: active=有効 / inactive=無効';
+COMMENT ON COLUMN t_product.remarks      IS '備考（任意）';
+COMMENT ON COLUMN t_product.created_at   IS '作成日時（自動設定）';
+COMMENT ON COLUMN t_product.updated_at   IS '更新日時（更新時に自動更新）';
+COMMENT ON COLUMN t_product.deleted_at   IS '削除日時（NULL=未削除、論理削除）';
+COMMENT ON COLUMN t_product.created_by   IS '作成者（ログインユーザー名）';
+COMMENT ON COLUMN t_product.updated_by   IS '更新者（ログインユーザー名）';
+
+-- インデックス
+-- 品番のユニーク制約: 論理削除されていないレコードのみ対象（部分インデックス）
+CREATE UNIQUE INDEX uq_t_product_code_active
+    ON t_product (product_code)
+    WHERE deleted_at IS NULL;
+
+-- 一覧取得・検索用インデックス
+CREATE INDEX idx_t_product_category    ON t_product (category_id);
+CREATE INDEX idx_t_product_status      ON t_product (status);
+CREATE INDEX idx_t_product_deleted_at  ON t_product (deleted_at);
+-- 品名の部分一致検索用（LIKE '%xxx%' はフルスキャンになるため、データ量次第でpg_trgm拡張の検討も可）
+CREATE INDEX idx_t_product_name        ON t_product (product_name);
+
+
+-- =============================================================
+-- 3. 製品仕様・スペック情報テーブル (t_product_spec)
+-- =============================================================
+-- 製品の仕様・スペック情報を管理する。
+-- t_product と 1対1 の関係。製品登録時に同時に作成される。
+-- =============================================================
+CREATE TABLE t_product_spec (
+    spec_id         BIGSERIAL       NOT NULL,           -- スペックID（自動採番）
+    product_id      BIGINT          NOT NULL,           -- 製品ID（t_product 参照）
+    material        VARCHAR(50),                        -- 材質（例: SUS304）
+    dimension_w     NUMERIC(10, 2), -- 寸法・幅 (mm)
+    dimension_h     NUMERIC(10, 2), -- 寸法・高さ (mm)
+    dimension_d     NUMERIC(10, 2), -- 寸法・奥行 (mm)
+    weight          NUMERIC(10, 2), -- 重量 (g)
+    load_capacity   NUMERIC(10, 2), -- 耐荷重 (kg)
+    spec_note       VARCHAR(1000),                      -- 仕様補足（任意）
+    created_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 作成日時
+    updated_at      TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP, -- 更新日時
+
+    -- 主キー制約
+    CONSTRAINT pk_t_product_spec PRIMARY KEY (spec_id),
+
+    -- 外部キー制約（製品テーブル参照）
+    CONSTRAINT fk_t_product_spec_product FOREIGN KEY (product_id)
+        REFERENCES t_product (product_id)
+        ON UPDATE CASCADE
+        ON DELETE CASCADE,  -- 製品削除時にスペックも削除
+
+    -- 数値チェック制約（0以上）
+    CONSTRAINT chk_spec_dimension_w    CHECK (dimension_w    IS NULL OR dimension_w    >= 0),
+    CONSTRAINT chk_spec_dimension_h    CHECK (dimension_h    IS NULL OR dimension_h    >= 0),
+    CONSTRAINT chk_spec_dimension_d    CHECK (dimension_d    IS NULL OR dimension_d    >= 0),
+    CONSTRAINT chk_spec_weight         CHECK (weight         IS NULL OR weight         >= 0),
+    CONSTRAINT chk_spec_load_capacity  CHECK (load_capacity  IS NULL OR load_capacity  >= 0)
+);
+
+-- コメント
+COMMENT ON TABLE  t_product_spec               IS '製品仕様・スペック情報テーブル';
+COMMENT ON COLUMN t_product_spec.spec_id       IS 'スペックID（自動採番）';
+COMMENT ON COLUMN t_product_spec.product_id    IS '製品ID（t_product.product_id 参照）';
+COMMENT ON COLUMN t_product_spec.material      IS '材質（例: SUS304, A6063）';
+COMMENT ON COLUMN t_product_spec.dimension_w   IS '寸法・幅（mm）小数点以下2桁';
+COMMENT ON COLUMN t_product_spec.dimension_h   IS '寸法・高さ（mm）小数点以下2桁';
+COMMENT ON COLUMN t_product_spec.dimension_d   IS '寸法・奥行（mm）小数点以下2桁';
+COMMENT ON COLUMN t_product_spec.weight        IS '重量（g）小数点以下2桁';
+COMMENT ON COLUMN t_product_spec.load_capacity IS '耐荷重（kg）小数点以下2桁';
+COMMENT ON COLUMN t_product_spec.spec_note     IS '仕様補足（自由記述）';
+COMMENT ON COLUMN t_product_spec.created_at    IS '作成日時';
+COMMENT ON COLUMN t_product_spec.updated_at    IS '更新日時';
+
+-- インデックス
+CREATE UNIQUE INDEX uq_t_product_spec_product ON t_product_spec (product_id); -- 1製品1スペック
+
+
+-- =============================================================
+-- 4. updated_at 自動更新トリガー
+-- =============================================================
+-- UPDATE 時に updated_at を自動で現在時刻にセットする。
+-- =============================================================
+
+-- トリガー関数（共通）
+CREATE OR REPLACE FUNCTION fn_set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = CURRENT_TIMESTAMP;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- m_category
+CREATE TRIGGER trg_m_category_updated_at
+    BEFORE UPDATE ON m_category
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+-- t_product
+CREATE TRIGGER trg_t_product_updated_at
+    BEFORE UPDATE ON t_product
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+-- t_product_spec
+CREATE TRIGGER trg_t_product_spec_updated_at
+    BEFORE UPDATE ON t_product_spec
+    FOR EACH ROW EXECUTE FUNCTION fn_set_updated_at();
+
+
+-- =============================================================
+-- 5. 初期データ投入（カテゴリマスタ）
+-- =============================================================
+INSERT INTO m_category (category_name, sort_order) VALUES
+    ('締結部品',       1),
+    ('電子部品',       2),
+    ('機構部品',       3),
+    ('樹脂部品',       4),
+    ('金属加工品',     5),
+    ('その他',        99);
+
+
+-- =============================================================
+-- 6. テスト用サンプルデータ（開発環境のみ投入）
+-- =============================================================
+-- ※ 本番環境への投入は禁止
+-- =============================================================
+
+-- 製品情報
+INSERT INTO t_product (product_code, product_name, category_id, status, remarks, created_by, updated_by) VALUES
+    ('ABC-001', '精密ボルト M6×20',     1, 'active',   'JIS B 1176 準拠',      'dev_user', 'dev_user'),
+    ('ABC-002', '六角ナット M6',         1, 'active',   NULL,                   'dev_user', 'dev_user'),
+    ('ELC-001', 'セラミックコンデンサ',   2, 'active',   '1μF / 50V',           'dev_user', 'dev_user'),
+    ('MEC-001', 'リニアガイド LM8UU',    3, 'inactive', '廃番予定',              'dev_user', 'dev_user'),
+    ('MTL-001', 'アルミ板 A6063-T5',    5, 'active',   '厚み2mm / 定尺500×1000', 'dev_user', 'dev_user');
+
+-- 仕様・スペック情報
+INSERT INTO t_product_spec (product_id, material, dimension_w, dimension_h, dimension_d, weight, load_capacity, spec_note) VALUES
+    (1, 'ステンレス SUS304',  6.00,  20.00,  6.00,   2.50,  NULL,  'トルク管理要。適正締付トルク 6Nm'),
+    (2, 'ステンレス SUS304',  10.00, 5.00,   10.00,  1.20,  NULL,  NULL),
+    (3, 'セラミック',         2.00,  1.20,   NULL,   0.01,  NULL,  '温度特性: X5R / -55〜+85°C'),
+    (4, '鋼 / 外輪: 鉄',     15.00, 24.00,  NULL,   9.00,  2.50,  '内径φ8mm、動定格荷重2.5N'),
+    (5, 'アルミ A6063-T5',   500.00, 2.00,  1000.00, 270.00, NULL, '表面処理: アルマイト処理済み');
+
+
+-- =============================================================
+-- 7. 確認用クエリ（実行確認後は削除）
+-- =============================================================
+/*
+-- テーブル一覧確認
+SELECT table_name FROM information_schema.tables
+WHERE table_schema = 'public'
+ORDER BY table_name;
+
+-- 製品一覧（論理削除されていないもの）
+SELECT
+    p.product_id,
+    p.product_code,
+    p.product_name,
+    c.category_name,
+    p.status,
+    s.material,
+    s.dimension_w,
+    s.dimension_h,
+    s.weight
+FROM t_product p
+JOIN m_category c ON p.category_id = c.category_id
+LEFT JOIN t_product_spec s ON p.product_id = s.product_id
+WHERE p.deleted_at IS NULL
+ORDER BY p.product_code;
+
+-- 論理削除の実行例
+UPDATE t_product
+SET deleted_at = CURRENT_TIMESTAMP, updated_by = 'dev_user'
+WHERE product_id = 1;
+
+-- 削除済み含む全件確認
+SELECT product_id, product_code, deleted_at FROM t_product;
+*/
